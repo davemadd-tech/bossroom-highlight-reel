@@ -1,0 +1,69 @@
+# Builds the Playcast Boss Room highlight reel in the cloud: an x86_64 Android APK for Playcast
+# hosts, plus a Linux desktop build used only to render the preview video.
+#
+# One-time setup (an engineer, ~10 minutes): Settings > Secrets and variables > Actions, add
+#   UNITY_EMAIL     the Unity account email
+#   UNITY_PASSWORD  its password (the account must not use two-factor sign-in codes)
+#   UNITY_SERIAL    the Unity Pro seat serial (leave unset only if the org qualifies for Personal)
+# Then run it from the Actions tab (Run workflow) or push to main.
+
+name: Playcast reel build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['Assets/**', 'Packages/**', 'ProjectSettings/**', '.github/workflows/playcast-reel.yml']
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: Android
+            method: Playcast.Editor.PlaycastBuild.BuildAndroid
+            artifact: BossRoom-HighlightReel-x86_64-apk
+            path: build/Android
+          - target: StandaloneLinux64
+            method: Playcast.Editor.PlaycastBuild.BuildLinuxRecorder
+            artifact: BossRoom-HighlightReel-linux-recorder
+            path: build/Linux
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune -af || true
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-${{ matrix.target }}-${{ hashFiles('Packages/packages-lock.json', 'Packages/manifest.json') }}
+          restore-keys: Library-${{ matrix.target }}-
+
+      - uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        with:
+          unityVersion: 2022.3.22f1
+          targetPlatform: ${{ matrix.target }}
+          buildMethod: ${{ matrix.method }}
+          customParameters: -playcastOut build
+          allowDirtyBuild: true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.path }}
+          retention-days: 30

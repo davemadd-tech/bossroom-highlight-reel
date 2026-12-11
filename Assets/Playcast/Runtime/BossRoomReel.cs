@@ -1,0 +1,545 @@
+// Boss Room highlight reel for Playcast (v0.1).
+//
+// Turns Unity's Boss Room sample into a ~4 minute speed-run / highlight-reel playable:
+//   menus skipped (auto-hosts a local single-player session), a one-tap hero pick,
+//   then three scripted beats in the real dungeon with the real characters, AI and VFX:
+//     1. ambush       - imp waves pour in around the hero the moment they land
+//     2. overcharged  - hero powered up, cut through the forced-open gate into a bigger horde
+//     3. boss         - the Imp Boss (HP raised for a real fight), slow motion on the killing blow
+//   payoff: DUNGEON CLEARED, clear time, imps destroyed, CTA + Play Again.
+//
+// No scene edits: the director creates itself at startup ([RuntimeInitializeOnLoadMethod]).
+// Two small hooks were added to Boss Room itself:
+//   ServerCharSelectState.EndLobbyDelaySeconds and ServerCharacter.PlayerDamageScale.
+//
+// Command line (desktop builds): -playcast-record <dir> renders a 30 fps frame + audio capture
+// with the autoplay bot; -playcast-autoplay runs the bot without recording.
+
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using Unity.BossRoom.ConnectionManagement;
+using Unity.BossRoom.Gameplay.Actions;
+using Unity.BossRoom.Gameplay.Configuration;
+using Unity.BossRoom.Gameplay.GameplayObjects;
+using Unity.BossRoom.Gameplay.GameplayObjects.Character;
+using Unity.BossRoom.Gameplay.GameState;
+using Unity.Netcode;
+using UnityEngine;
+using UnityEngine.AI;
+using UnityEngine.SceneManagement;
+using GameAction = Unity.BossRoom.Gameplay.Actions.Action;
+
+namespace Playcast
+{
+    public class BossRoomReel : PlaycastPlayable
+    {
+        // ---------- tuning ----------
+        const int k_BossHP = 2600;                 // original 500: about 9 seconds against an archer
+        const float k_PlayerDamageScale = 0.6f;    // imps hit softer; the reel is a showcase, not a fail state
+        const float k_SecondWindAt = 0.30f;        // heal when HP drops below 30 %
+        static readonly int[] k_AmbushWaves = { 5, 7, 9 };
+        static readonly int[] k_AmbushVandals = { 0, 1, 2 };
+        static readonly int[] k_HordeWaves = { 8, 10, 12 };
+        static readonly int[] k_HordeVandals = { 1, 2, 3 };
+        const float k_WaveGapMax = 14f;            // next wave at the latest after this many seconds
+        const float k_AmbushCap = 75f, k_HordeCap = 80f;
+
+        static readonly CharacterTypeEnum[] k_Heroes = { CharacterTypeEnum.Tank, CharacterTypeEnum.Archer, CharacterTypeEnum.Mage, CharacterTypeEnum.Rogue };
+        static readonly string[] k_HeroBlurb = { "Shield rush. Takes the hits.", "Volleys from range.", "Bolts and heals.", "Dash strikes from the shadows." };
+
+        enum Phase { Boot, Hosting, Picking, Entering, Fighting, Over }
+        Phase m_Phase = Phase.Boot;
+
+        bool m_Autoplay;
+        ReelRecorder m_Recorder;
+        float m_PickShownAt;
+        int m_PickedSeat = -1;
+        CharacterTypeEnum m_PickedType = CharacterTypeEnum.Archer;
+        readonly Dictionary<CharacterTypeEnum, Sprite> m_Portraits = new Dictionary<CharacterTypeEnum, Sprite>();
+
+        ServerCharacter m_Hero;
+        ServerCharacter m_Boss;
+        GameObject m_ImpPrefab, m_VandalPrefab;
+        readonly HashSet<ulong> m_Counted = new HashSet<ulong>();
+        readonly List<ServerCharacter> m_Spawned = new List<ServerCharacter>();
+        string m_Beat = "";
+        float m_ClearTime = -1f;
+        int m_SecondWinds;
+
+        // runtime changes to shared ScriptableObjects, undone on replay
+        readonly Dictionary<ActionConfig, (float reuse, int amount)> m_ActionRestore = new Dictionary<ActionConfig, (float, int)>();
+        readonly Dictionary<CharacterClass, float> m_SpeedRestore = new Dictionary<CharacterClass, float>();
+        int m_BossBaseHPRestore = -1;
+        CharacterClass m_BossClass;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        static void Boot()
+        {
+            if (Instance == null) new GameObject("PlaycastReel").AddComponent<BossRoomReel>();
+        }
+
+        protected override void Awake()
+        {
+            sessionSeconds = 240f;
+            gameTitle = "BOSS ROOM";
+            scoreLabel = "IMPS";
+            ctaText = "PLAY THE FULL GAME";
+            ctaUrl = "https://unity.com/demos/small-scale-coop-sample";
+            credits = "Boss Room © Unity Technologies, Unity Companion License. Playcast highlight-reel prototype.";
+            gameplayScene = "";
+            simulateMouseWithTouches = true;   // Boss Room's tap-to-move and HUD rely on touch-as-mouse
+            touchButtons = new string[0];      // Boss Room ships its own touch HUD
+            loadingText = "Entering the dungeon...";
+            base.Awake();
+            if (Instance != this) return;
+
+            var args = System.Environment.GetCommandLineArgs();
+            int ri = System.Array.IndexOf(args, "-playcast-record");
+            if (ri >= 0 && ri + 1 < args.Length)
+            {
+                m_Recorder = gameObject.AddComponent<ReelRecorder>();
+                m_Recorder.Init(args[ri + 1], 30);
+                m_Autoplay = true;
+            }
+            if (System.Array.IndexOf(args, "-playcast-autoplay") >= 0) m_Autoplay = true;
+
+            ServerCharSelectState.EndLobbyDelaySeconds = 0.25f;
+            ServerCharacter.PlayerDamageScale = k_PlayerDamageScale;
+            SceneManager.sceneLoaded += OnSceneLoaded;
+        }
+
+        void OnDestroy()
+        {
+            SceneManager.sceneLoaded -= OnSceneLoaded;
+        }
+
+        void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            if (mode != LoadSceneMode.Single) return;
+            switch (scene.name)
+            {
+                case "MainMenu":
+                    if (m_Phase == Phase.Boot || m_Phase == Phase.Over) { m_Phase = Phase.Hosting; CurrentState = State.Loading; StartCoroutine(HostWhenReady()); }
+                    break;
+                case "CharSelect":
+                    StartCoroutine(PickHero());
+                    break;
+                case "BossRoom":
+                    StartCoroutine(RunReel());
+                    break;
+            }
+        }
+
+        // ---------- 1. skip the menus: host a local session ----------
+        IEnumerator HostWhenReady()
+        {
+            loadingText = "Entering the dungeon...";
+            int[] ports = { 9998, 9997, 9996 };
+            foreach (var port in ports)
+            {
+                ConnectionManager cm = null;
+                while ((cm = FindObjectOfType<ConnectionManager>()) == null || NetworkManager.Singleton == null) yield return null;
+                yield return WaitClock(0.3f);
+                cm.StartHostIp("Hero", "127.0.0.1", port);
+                ReportEvent("host_start", $"port={port}");
+                float until = Clock + 8f;
+                while (Clock < until && SceneManager.GetActiveScene().name != "CharSelect") yield return null;
+                if (SceneManager.GetActiveScene().name == "CharSelect") yield break;
+                ReportEvent("host_retry");
+            }
+        }
+
+        // ---------- 2. one-tap hero pick ----------
+        IEnumerator PickHero()
+        {
+            NetworkCharSelection ncs = null;
+            while ((ncs = FindObjectOfType<NetworkCharSelection>()) == null || !ncs.IsSpawned || ncs.LobbyPlayers.Count == 0) yield return null;
+            m_Portraits.Clear();
+            foreach (var avatar in ncs.AvatarConfiguration)
+                if (avatar != null && avatar.CharacterClass != null && !m_Portraits.ContainsKey(avatar.CharacterClass.CharacterType))
+                    m_Portraits[avatar.CharacterClass.CharacterType] = avatar.Portrait;
+
+            m_PickedSeat = -1;
+            m_Phase = Phase.Picking;
+            m_PickShownAt = Clock;
+            if (m_Recorder != null) m_Recorder.Begin();
+            ReportEvent("hero_pick_shown");
+
+            float autoPickAfter = m_Autoplay ? 1.6f : 6f;
+            while (m_PickedSeat < 0)
+            {
+                if (Clock - m_PickShownAt > autoPickAfter) ChooseHero(CharacterTypeEnum.Archer, ncs, false);
+                yield return null;
+            }
+        }
+
+        void ChooseHero(CharacterTypeEnum type, NetworkCharSelection ncs, bool byPlayer)
+        {
+            if (m_PickedSeat >= 0 || ncs == null) return;
+            int seat = -1;
+            for (int i = 0; i < ncs.AvatarConfiguration.Length; i++)
+                if (ncs.AvatarConfiguration[i] != null && ncs.AvatarConfiguration[i].CharacterClass.CharacterType == type) { seat = i; break; }
+            if (seat < 0) seat = 0;
+            m_PickedSeat = seat;
+            m_PickedType = ncs.AvatarConfiguration[seat].CharacterClass.CharacterType;
+            ulong me = NetworkManager.Singleton.LocalClientId;
+            ncs.ServerChangeSeatRpc(me, seat, false);
+            ncs.ServerChangeSeatRpc(me, seat, true);
+            ReportEvent("hero_pick", $"hero={m_PickedType} by={(byPlayer ? "player" : "auto")} t={Clock - m_PickShownAt:F1}");
+            m_Phase = Phase.Entering;
+            CutFlash();
+        }
+
+        // ---------- 3. the reel ----------
+        IEnumerator RunReel()
+        {
+            ulong me = NetworkManager.Singleton.LocalClientId;
+            while ((m_Hero = PlayerServerCharacter.GetPlayerServerCharacter(me)) == null || !m_Hero.IsSpawned) yield return null;
+            yield return WaitClock(0.4f);   // camera settles on the hero
+
+            Application.targetFrameRate = 60;
+            m_Counted.Clear(); m_Spawned.Clear(); m_ClearTime = -1f; m_SecondWinds = 0;
+
+            foreach (var spawner in FindObjectsOfType<ServerWaveSpawner>()) spawner.SetSpawnerEnabled(false);
+            foreach (var door in FindObjectsOfType<SwitchedDoor>()) door.ForceOpen = false;
+
+            foreach (var np in NetworkManager.Singleton.NetworkConfig.Prefabs.Prefabs)
+            {
+                if (np.Prefab == null) continue;
+                if (np.Prefab.name == "Imp") m_ImpPrefab = np.Prefab;
+                else if (np.Prefab.name == "VandalImp") m_VandalPrefab = np.Prefab;
+            }
+
+            m_Boss = FindObjectsOfType<ServerCharacter>().FirstOrDefault(c => c.CharacterType == CharacterTypeEnum.ImpBoss);
+            if (m_Boss != null)
+            {
+                m_BossClass = m_Boss.CharacterClass;
+                if (m_BossBaseHPRestore < 0) m_BossBaseHPRestore = m_BossClass.BaseHP.Value;
+                m_BossClass.BaseHP.Value = k_BossHP;
+                m_Boss.NetHealthState.HitPoints.Value = k_BossHP;
+            }
+
+            m_Phase = Phase.Fighting;
+            BeginPlaying();
+            CutFlash();
+            StartCoroutine(CountKills());
+            StartCoroutine(SecondWind());
+            if (m_Autoplay) StartCoroutine(AutoplayBot());
+
+            Vector3 start = m_Hero.physicsWrapper.Transform.position;
+
+            // Beat 1: ambush at the dungeon entrance
+            m_Beat = "ambush";
+            StartBeat("ambush", "AMBUSH!");
+            yield return Waves(k_AmbushWaves, k_AmbushVandals, 7f, 10f, k_AmbushCap, firstWaveDelay: 0.6f);
+            if (CurrentState != State.Playing) yield break;
+
+            // Beat 2: overcharged, through the gate into the horde
+            yield return WaitClock(0.8f);
+            m_Beat = "overcharged";
+            Overcharge(true);
+            foreach (var door in FindObjectsOfType<SwitchedDoor>()) door.ForceOpen = true;
+            var gate = FindObjectsOfType<SwitchedDoor>().OrderBy(d => (d.transform.position - start).sqrMagnitude).FirstOrDefault();
+            if (gate != null)
+            {
+                Vector3 dir = Flat(gate.transform.position - start);
+                TeleportHero(gate.transform.position + dir * 9f, gate.transform.position - dir * 4f);
+            }
+            StartBeat("overcharged", "OVERCHARGED!  DOUBLE POWER");
+            yield return Waves(k_HordeWaves, k_HordeVandals, 7f, 11f, k_HordeCap, firstWaveDelay: 1.2f);
+            if (CurrentState != State.Playing) yield break;
+
+            // Beat 3: the boss
+            yield return WaitClock(0.8f);
+            m_Beat = "boss";
+            if (m_Boss != null && m_Boss.LifeState == LifeState.Alive)
+            {
+                Vector3 from = gate != null ? gate.transform.position : start;
+                Vector3 dirB = Flat(m_Boss.physicsWrapper.Transform.position - from);
+                TeleportHero(m_Boss.physicsWrapper.Transform.position - dirB * 11f, from);
+            }
+            StartBeat("boss", "THE IMP BOSS");
+            bool addsSent = false;
+            while (CurrentState == State.Playing && m_Boss != null && m_Boss.LifeState == LifeState.Alive)
+            {
+                if (!addsSent && m_Boss.HitPoints < k_BossHP / 2)
+                {
+                    addsSent = true;
+                    ShowBanner("REINFORCEMENTS", 1.8f);
+                    ReportEvent("reinforcements", "n=6");
+                    SpawnRing(m_ImpPrefab, 5, m_Hero.physicsWrapper.Transform.position, 7f, 10f);
+                    SpawnRing(m_VandalPrefab, 1, m_Hero.physicsWrapper.Transform.position, 9f, 11f);
+                }
+                yield return null;
+            }
+            if (CurrentState != State.Playing) yield break;
+
+            // Payoff
+            m_ClearTime = Elapsed;
+            AddScore(0, "boss_defeated");
+            StartCoroutine(SlowMotion(0.25f, 1.4f));
+            ShowBanner("BOSS DEFEATED", 2.4f);
+            ReportEvent("cleared", $"t={m_ClearTime:F1}");
+            yield return WaitClock(2.8f);
+            int sec = Mathf.RoundToInt(m_ClearTime);
+            EndSession("DUNGEON CLEARED", $"Cleared in {sec / 60}:{sec % 60:00}   ·   {Score} imps destroyed");
+        }
+
+        IEnumerator Waves(int[] imps, int[] vandals, float rMin, float rMax, float cap, float firstWaveDelay)
+        {
+            float beatStart = Elapsed;
+            yield return WaitClock(firstWaveDelay);
+            for (int w = 0; w < imps.Length; w++)
+            {
+                if (CurrentState != State.Playing) yield break;
+                Vector3 at = m_Hero.physicsWrapper.Transform.position;
+                SpawnRing(m_ImpPrefab, imps[w], at, rMin, rMax);
+                SpawnRing(m_VandalPrefab, vandals[w], at, rMax, rMax + 3f);
+                if (w > 0) { ShowBanner(w == imps.Length - 1 ? "FINAL WAVE" : $"WAVE {w + 1}", 1.6f); }
+                ReportEvent("wave", $"beat={m_Beat} n={imps[w] + vandals[w]} t={Elapsed:F1}");
+                float waveStart = Elapsed;
+                while (CurrentState == State.Playing && AliveSpawned() > 1 && Elapsed - waveStart < k_WaveGapMax && Elapsed - beatStart < cap) yield return null;
+                if (Elapsed - beatStart >= cap) break;
+            }
+            while (CurrentState == State.Playing && AliveSpawned() > 0 && Elapsed - beatStart < cap) yield return null;
+            if (CurrentState == State.Playing) ShowBanner("CLEARED", 1.2f);
+        }
+
+        int AliveSpawned()
+        {
+            m_Spawned.RemoveAll(c => c == null);
+            return m_Spawned.Count(c => c.LifeState == LifeState.Alive);
+        }
+
+        void SpawnRing(GameObject prefab, int count, Vector3 center, float rMin, float rMax)
+        {
+            if (prefab == null || count <= 0) return;
+            float phase = Random.value * 360f;
+            for (int i = 0; i < count; i++)
+            {
+                float ang = (phase + i * 360f / count + Random.Range(-12f, 12f)) * Mathf.Deg2Rad;
+                Vector3 p = center + new Vector3(Mathf.Cos(ang), 0, Mathf.Sin(ang)) * Random.Range(rMin, rMax);
+                if (!NavMesh.SamplePosition(p, out var hit, 4f, NavMesh.AllAreas)) continue;
+                var go = Instantiate(prefab, hit.position, Quaternion.LookRotation(Flat(center - hit.position)));
+                var no = go.GetComponent<NetworkObject>();
+                no.Spawn(true);
+                var sc = go.GetComponent<ServerCharacter>();
+                if (sc != null) m_Spawned.Add(sc);
+            }
+        }
+
+        void TeleportHero(Vector3 target, Vector3 lookAt)
+        {
+            Vector3 dest = target;
+            for (float r = 3f; r <= 15f; r += 4f)
+                if (NavMesh.SamplePosition(target, out var hit, r, NavMesh.AllAreas)) { dest = hit.position; break; }
+            CutFlash();
+            m_Hero.Movement.Teleport(dest);
+            var t = m_Hero.physicsWrapper.Transform;
+            Vector3 face = Flat(lookAt - dest);
+            if (face.sqrMagnitude > 0.01f) t.rotation = Quaternion.LookRotation(-face);
+            ReportEvent("teleport", $"beat={m_Beat}");
+        }
+
+        static Vector3 Flat(Vector3 v) { v.y = 0; return v.sqrMagnitude < 1e-4f ? Vector3.forward : v.normalized; }
+
+        void Overcharge(bool on)
+        {
+            if (on && m_Hero != null)
+            {
+                var cls = m_Hero.CharacterClass;
+                foreach (var a in new[] { cls.Skill1, cls.Skill2, cls.Skill3 })
+                {
+                    if (a == null || m_ActionRestore.ContainsKey(a.Config)) continue;
+                    m_ActionRestore[a.Config] = (a.Config.ReuseTimeSeconds, a.Config.Amount);
+                    a.Config.ReuseTimeSeconds *= 0.5f;
+                    a.Config.Amount *= 2;
+                }
+                if (!m_SpeedRestore.ContainsKey(cls)) { m_SpeedRestore[cls] = cls.Speed; cls.Speed *= 1.5f; }
+            }
+            else
+            {
+                foreach (var kv in m_ActionRestore) { kv.Key.ReuseTimeSeconds = kv.Value.reuse; kv.Key.Amount = kv.Value.amount; }
+                m_ActionRestore.Clear();
+                foreach (var kv in m_SpeedRestore) kv.Key.Speed = kv.Value;
+                m_SpeedRestore.Clear();
+                if (m_BossClass != null && m_BossBaseHPRestore > 0) m_BossClass.BaseHP.Value = m_BossBaseHPRestore;
+            }
+        }
+
+        IEnumerator CountKills()
+        {
+            
+            while (m_Phase == Phase.Fighting)
+            {
+                foreach (var c in FindObjectsOfType<ServerCharacter>())
+                {
+                    if (!c.IsNpc || c.LifeState == LifeState.Alive || !c.IsSpawned) continue;
+                    if (c.CharacterType != CharacterTypeEnum.Imp && c.CharacterType != CharacterTypeEnum.VandalImp) continue;
+                    if (m_Counted.Add(c.NetworkObjectId)) AddScore(1, "kill");
+                }
+                yield return WaitClock(0.25f);
+            }
+        }
+
+        IEnumerator SecondWind()
+        {
+            
+            while (m_Phase == Phase.Fighting)
+            {
+                if (m_Hero != null && CurrentState == State.Playing && m_Hero.LifeState == LifeState.Alive)
+                {
+                    int max = m_Hero.CharacterClass.BaseHP.Value;
+                    if (m_Hero.HitPoints < max * k_SecondWindAt && m_Hero.TryGetComponent(out IDamageable dmg))
+                    {
+                        dmg.ReceiveHP(null, Mathf.RoundToInt(max * 0.75f) - m_Hero.HitPoints);
+                        m_SecondWinds++;
+                        ShowBanner("SECOND WIND", 1.4f);
+                        ReportEvent("second_wind", $"n={m_SecondWinds} t={Elapsed:F1}");
+                    }
+                }
+                yield return WaitClock(0.25f);
+            }
+        }
+
+        IEnumerator SlowMotion(float scale, float realSeconds)
+        {
+            Time.timeScale = scale;
+            yield return WaitClock(realSeconds);
+            Time.timeScale = 1f;
+        }
+
+        // ---------- autoplay bot (recording and demo only) ----------
+        IEnumerator AutoplayBot()
+        {
+            yield return WaitClock(1.1f);
+            float nextSpecial = 0f;
+            
+            while (m_Phase == Phase.Fighting && CurrentState == State.Playing)
+            {
+                if (m_Hero != null && m_Hero.LifeState == LifeState.Alive)
+                {
+                    Vector3 me = m_Hero.physicsWrapper.Transform.position;
+                    var foes = FindObjectsOfType<ServerCharacter>()
+                        .Where(c => c.IsNpc && c.LifeState == LifeState.Alive && c.IsSpawned && (c.physicsWrapper.Transform.position - me).sqrMagnitude < 28f * 28f)
+                        .OrderBy(c => (c.physicsWrapper.Transform.position - me).sqrMagnitude).ToList();
+                    if (foes.Count > 0)
+                    {
+                        MarkFirstInput();
+                        var cls = m_Hero.CharacterClass;
+                        var target = foes[0];
+                        if (m_Beat == "boss" && m_Boss != null && m_Boss.LifeState == LifeState.Alive && foes.Count(f => f.CharacterType != CharacterTypeEnum.ImpBoss) < 3) target = m_Boss;
+
+                        // area special on clusters (Archer volley), every ~5 s
+                        if (cls.Skill3 != null && Clock > nextSpecial && cls.CharacterType == CharacterTypeEnum.Archer)
+                        {
+                            var cluster = foes.Take(6).ToList();
+                            if (cluster.Count >= 3 || target == m_Boss)
+                            {
+                                Vector3 c = Vector3.zero; foreach (var f in cluster) c += f.physicsWrapper.Transform.position; c /= cluster.Count;
+                                var volley = ActionRequestData.Create(cls.Skill3);
+                                volley.Position = target == m_Boss ? m_Boss.physicsWrapper.Transform.position : c;
+                                volley.ShouldQueue = false;
+                                m_Hero.PlayAction(ref volley);
+                                nextSpecial = Clock + 5f;
+                                yield return WaitClock(1.1f);
+                                continue;
+                            }
+                        }
+
+                        if (!m_Hero.ActionPlayer.GetActiveActionInfo(out var active) || active.ActionID.ID != cls.Skill1.ActionID.ID ||
+                            active.TargetIds == null || active.TargetIds.Length == 0 || active.TargetIds[0] != target.NetworkObjectId)
+                        {
+                            var attack = ActionRequestData.Create(cls.Skill1);
+                            attack.TargetIds = new[] { target.NetworkObjectId };
+                            attack.ShouldClose = true;
+                            attack.ShouldQueue = false;
+                            m_Hero.PlayAction(ref attack);
+                        }
+                    }
+                }
+                yield return WaitClock(0.25f);
+            }
+        }
+
+        // ---------- session hooks ----------
+        protected override void OnTimeUp()
+        {
+            EndSession("TIME'S UP", $"{Score} imps destroyed   ·   the Imp Boss is still waiting");
+        }
+
+        protected override void OnSessionEnded()
+        {
+            m_Phase = Phase.Over;
+            Time.timeScale = 1f;
+            if (m_Recorder != null) m_Recorder.FinishAfter(6f);
+        }
+
+        protected override void OnReplay()
+        {
+            Overcharge(false);
+            m_Phase = Phase.Over;
+            loadingText = "Back into the dungeon...";
+            var cm = FindObjectOfType<ConnectionManager>();
+            if (cm != null) cm.RequestShutdown();   // returns to MainMenu, which hosts again
+        }
+
+        protected override void Update()
+        {
+            base.Update();
+            if (m_Phase == Phase.Picking && !m_Autoplay)
+            {
+                if (Input.GetKeyDown(KeyCode.Alpha1)) Choose(0);
+                if (Input.GetKeyDown(KeyCode.Alpha2)) Choose(1);
+                if (Input.GetKeyDown(KeyCode.Alpha3)) Choose(2);
+                if (Input.GetKeyDown(KeyCode.Alpha4)) Choose(3);
+            }
+        }
+
+        void Choose(int i) => ChooseHero(k_Heroes[i], FindObjectOfType<NetworkCharSelection>(), true);
+
+        protected override void OnGUI()
+        {
+            float s = UiScale;
+            if (m_Phase == Phase.Hosting || m_Phase == Phase.Entering || (m_Phase == Phase.Over && CurrentState == State.Loading))
+            {
+                GUI.depth = -1000;
+                Fill(new Rect(0, 0, Screen.width, Screen.height), new Color(0.03f, 0.02f, 0.06f, 1f));
+                ShadowLabel(new Rect(0, Screen.height * 0.36f, Screen.width, 110 * s), gameTitle, Style(96, TextAnchor.MiddleCenter, FontStyle.Bold, new Color(1f, 0.82f, 0.35f)));
+                ShadowLabel(new Rect(0, Screen.height * 0.50f, Screen.width, 70 * s), loadingText, Style(36, TextAnchor.MiddleCenter, FontStyle.Normal, new Color(1f, 0.9f, 0.75f)));
+                return;
+            }
+            if (m_Phase == Phase.Picking)
+            {
+                GUI.depth = -1000;
+                Fill(new Rect(0, 0, Screen.width, Screen.height), new Color(0.03f, 0.02f, 0.06f, 0.78f));
+                ShadowLabel(new Rect(0, Screen.height * 0.10f, Screen.width, 100 * s), "CHOOSE YOUR HERO", Style(76, TextAnchor.MiddleCenter, FontStyle.Bold, new Color(1f, 0.82f, 0.35f)));
+                ShadowLabel(new Rect(0, Screen.height * 0.19f, Screen.width, 60 * s), "Clear the dungeon. Beat the Imp Boss. Four minutes.", Style(34, TextAnchor.MiddleCenter, FontStyle.Normal));
+                float cardW = 380 * s, cardH = 520 * s, gap = 40 * s;
+                float x0 = (Screen.width - (cardW * 4 + gap * 3)) / 2f, y0 = Screen.height * 0.30f;
+                for (int i = 0; i < k_Heroes.Length; i++)
+                {
+                    var r = new Rect(x0 + i * (cardW + gap), y0, cardW, cardH);
+                    bool hover = r.Contains(Event.current.mousePosition);
+                    Fill(r, hover ? new Color(0.30f, 0.18f, 0.45f, 0.95f) : new Color(0.14f, 0.09f, 0.22f, 0.92f));
+                    Fill(new Rect(r.x, r.y, r.width, 6 * s), new Color(1f, 0.72f, 0.2f, 1f));
+                    if (m_Portraits.TryGetValue(k_Heroes[i], out var sp) && sp != null)
+                    {
+                        var tex = sp.texture; var tr = sp.textureRect;
+                        var uv = new Rect(tr.x / tex.width, tr.y / tex.height, tr.width / tex.width, tr.height / tex.height);
+                        float side = cardW - 60 * s;
+                        GUI.DrawTextureWithTexCoords(new Rect(r.x + 30 * s, r.y + 30 * s, side, side), tex, uv);
+                    }
+                    ShadowLabel(new Rect(r.x, r.y + cardH - 165 * s, cardW, 60 * s), k_Heroes[i].ToString().ToUpper(), Style(46, TextAnchor.MiddleCenter));
+                    ShadowLabel(new Rect(r.x + 16 * s, r.y + cardH - 105 * s, cardW - 32 * s, 90 * s), k_HeroBlurb[i], Style(24, TextAnchor.UpperCenter, FontStyle.Normal, new Color(0.9f, 0.88f, 0.95f)));
+                    if (GUI.Button(r, GUIContent.none, GUIStyle.none) && !m_Autoplay) Choose(i);
+                }
+                float left = Mathf.Max(0f, (m_Autoplay ? 1.6f : 6f) - (Clock - m_PickShownAt));
+                ShadowLabel(new Rect(0, y0 + cardH + 30 * s, Screen.width, 50 * s), $"Archer in {Mathf.CeilToInt(left)}...", Style(28, TextAnchor.MiddleCenter, FontStyle.Normal, new Color(0.8f, 0.8f, 0.9f)));
+                return;
+            }
+            base.OnGUI();
+        }
+    }
+}
