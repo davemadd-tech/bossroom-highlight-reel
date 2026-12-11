@@ -24,6 +24,7 @@ using Unity.BossRoom.Gameplay.Configuration;
 using Unity.BossRoom.Gameplay.GameplayObjects;
 using Unity.BossRoom.Gameplay.GameplayObjects.Character;
 using Unity.BossRoom.Gameplay.GameState;
+using Unity.Multiplayer.Samples.Utilities;
 using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.AI;
@@ -62,7 +63,7 @@ namespace Playcast
         ServerCharacter m_Hero;
         ServerCharacter m_Boss;
         ServerCharacter m_BotTarget;
-        GameObject m_ImpPrefab, m_VandalPrefab;
+        GameObject m_ImpPrefab, m_VandalPrefab, m_BossPrefab;
         readonly HashSet<ulong> m_Counted = new HashSet<ulong>();
         readonly List<ServerCharacter> m_Spawned = new List<ServerCharacter>();
         string m_Beat = "";
@@ -213,14 +214,8 @@ namespace Playcast
                 else if (np.Prefab.name == "VandalImp") m_VandalPrefab = np.Prefab;
             }
 
-            m_Boss = FindObjectsOfType<ServerCharacter>().FirstOrDefault(c => c.CharacterType == CharacterTypeEnum.ImpBoss);
-            if (m_Boss != null)
-            {
-                m_BossClass = m_Boss.CharacterClass;
-                if (m_BossBaseHPRestore < 0) m_BossBaseHPRestore = m_BossClass.BaseHP.Value;
-                m_BossClass.BaseHP.Value = k_BossHP;
-                m_Boss.NetHealthState.HitPoints.Value = k_BossHP;
-            }
+            foreach (var np in NetworkManager.Singleton.NetworkConfig.Prefabs.Prefabs)
+                if (np.Prefab != null && np.Prefab.name == "ImpBoss") m_BossPrefab = np.Prefab;
 
             HideClutter();
             Empower(3f, 1f);
@@ -240,16 +235,20 @@ namespace Playcast
             yield return Waves(k_AmbushWaves, k_AmbushVandals, 4.5f, 7.5f, k_AmbushCap, firstWaveDelay: 0.6f);
             if (CurrentState != State.Playing) yield break;
 
-            // Beat 2: overcharged, through the gate into the horde
+            // Beat 2: overcharged, through the gate into the horde.
+            // The dungeon streams in by area (additive scenes): stepping into an area's trigger loads it.
             yield return WaitClock(0.8f);
             m_Beat = "overcharged";
             Overcharge(true);
+            Vector3 bossAreaCenter = AreaCenter("DungeonBossRoom", start);
+            yield return EnterArea("DungeonTransition", bossAreaCenter);
             foreach (var door in FindObjectsOfType<SwitchedDoor>()) door.ForceOpen = true;
-            var gate = FindObjectsOfType<SwitchedDoor>().OrderBy(d => (d.transform.position - start).sqrMagnitude).FirstOrDefault();
+            Vector3 here = m_Hero.physicsWrapper.Transform.position;
+            var gate = FindObjectsOfType<SwitchedDoor>().OrderBy(d => (d.transform.position - here).sqrMagnitude).FirstOrDefault();
             if (gate != null)
             {
-                Vector3 dir = Flat(gate.transform.position - start);
-                TeleportHero(gate.transform.position + dir * 9f, gate.transform.position - dir * 4f);
+                Vector3 dir = Flat(bossAreaCenter - gate.transform.position);
+                TeleportHero(gate.transform.position - dir * 8f, gate.transform.position + dir * 4f);
             }
             StartBeat("overcharged", "OVERCHARGED!  DOUBLE POWER");
             yield return Waves(k_HordeWaves, k_HordeVandals, 5f, 8.5f, k_HordeCap, firstWaveDelay: 1.2f);
@@ -258,11 +257,30 @@ namespace Playcast
             // Beat 3: the boss
             yield return WaitClock(0.8f);
             m_Beat = "boss";
-            if (m_Boss != null && m_Boss.LifeState == LifeState.Alive)
+            Vector3 from = m_Hero.physicsWrapper.Transform.position;
+            yield return EnterArea("DungeonBossRoom", from);
+            float waitBoss = Clock + 6f;
+            while ((m_Boss = FindObjectsOfType<ServerCharacter>().FirstOrDefault(c => c.CharacterType == CharacterTypeEnum.ImpBoss && c.IsSpawned)) == null && Clock < waitBoss)
+                yield return null;
+            if (m_Boss == null && m_BossPrefab != null)
             {
-                Vector3 from = gate != null ? gate.transform.position : start;
-                Vector3 dirB = Flat(m_Boss.physicsWrapper.Transform.position - from);
-                TeleportHero(m_Boss.physicsWrapper.Transform.position - dirB * 11f, from);
+                // Fallback: bring the boss to the hero.
+                Vector3 p0 = m_Hero.physicsWrapper.Transform.position + m_Hero.physicsWrapper.Transform.forward * 10f;
+                if (NavMesh.SamplePosition(p0, out var bh, 8f, NavMesh.AllAreas)) p0 = bh.position;
+                var go = Instantiate(m_BossPrefab, p0, Quaternion.LookRotation(Flat(m_Hero.physicsWrapper.Transform.position - p0)));
+                go.GetComponent<NetworkObject>().Spawn(true);
+                m_Boss = go.GetComponent<ServerCharacter>();
+                ReportEvent("boss_spawned_fallback");
+            }
+            if (m_Boss != null)
+            {
+                m_BossClass = m_Boss.CharacterClass;
+                if (m_BossBaseHPRestore < 0) m_BossBaseHPRestore = m_BossClass.BaseHP.Value;
+                m_BossClass.BaseHP.Value = k_BossHP;
+                m_Boss.NetHealthState.HitPoints.Value = k_BossHP;
+                Vector3 bp = m_Boss.physicsWrapper.Transform.position;
+                Vector3 dirB = Flat(bp - from);
+                TeleportHero(bp - dirB * 11f, bp - dirB * 20f);
             }
             StartBeat("boss", "THE IMP BOSS");
             int adds = 0;
@@ -330,6 +348,26 @@ namespace Playcast
             while (CurrentState == State.Playing && AliveNear(16f) > 0 && Elapsed - tail < k_WaveGapMax && Elapsed - beatStart < cap) yield return null;
             DespawnStragglers(0f);
             if (CurrentState == State.Playing) ShowBanner("CLEARED", 1.2f);
+        }
+
+        Vector3 AreaCenter(string sceneName, Vector3 fallback)
+        {
+            var field = typeof(ServerAdditiveSceneLoader).GetField("m_SceneName", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            foreach (var l in FindObjectsOfType<ServerAdditiveSceneLoader>())
+                if (field != null && (string)field.GetValue(l) == sceneName && l.TryGetComponent(out Collider col))
+                    return col.bounds.center;
+            return fallback;
+        }
+
+        // Step into an area's streaming trigger so its scene loads, and wait for it.
+        IEnumerator EnterArea(string sceneName, Vector3 faceTowards)
+        {
+            Vector3 c = AreaCenter(sceneName, m_Hero.physicsWrapper.Transform.position);
+            TeleportHero(c, c - Flat(faceTowards - c) * 5f);
+            ReportEvent("enter_area", $"scene={sceneName}");
+            float until = Clock + 8f;
+            while (!SceneManager.GetSceneByName(sceneName).isLoaded && Clock < until) yield return null;
+            yield return WaitClock(0.4f);
         }
 
         int AliveNear(float radius)
