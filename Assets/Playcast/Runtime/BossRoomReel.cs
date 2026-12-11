@@ -60,6 +60,7 @@ namespace Playcast
 
         ServerCharacter m_Hero;
         ServerCharacter m_Boss;
+        ServerCharacter m_BotTarget;
         GameObject m_ImpPrefab, m_VandalPrefab;
         readonly HashSet<ulong> m_Counted = new HashSet<ulong>();
         readonly List<ServerCharacter> m_Spawned = new List<ServerCharacter>();
@@ -467,14 +468,19 @@ namespace Playcast
                             }
                         }
 
-                        if (!m_Hero.ActionPlayer.GetActiveActionInfo(out var active) || active.ActionID.ID != cls.Skill1.ActionID.ID ||
-                            active.TargetIds == null || active.TargetIds.Length == 0 || active.TargetIds[0] != target.NetworkObjectId)
+                        // Only (re)issue the basic attack when idle or when the current target is gone:
+                        // re-issuing mid-swing cancels the attack before it lands.
+                        bool idle = m_Hero.ActionPlayer.RunningActionCount == 0;
+                        bool targetGone = m_BotTarget == null || m_BotTarget.LifeState != LifeState.Alive || !m_BotTarget.IsSpawned;
+                        bool switchToBoss = target == m_Boss && m_BotTarget != m_Boss;
+                        if (idle || targetGone || switchToBoss)
                         {
                             var attack = ActionRequestData.Create(cls.Skill1);
                             attack.TargetIds = new[] { target.NetworkObjectId };
                             attack.ShouldClose = true;
                             attack.ShouldQueue = false;
                             m_Hero.PlayAction(ref attack);
+                            m_BotTarget = target;
                         }
                     }
                 }
