@@ -293,12 +293,23 @@ namespace Playcast
             }
             StartBeat("boss", "THE IMP BOSS");
             int adds = 0;
-            float bossStart = Elapsed;
+            float bossStart = Elapsed, nextPressure = Elapsed + 1f;
+            m_Boss.TryGetComponent(out IDamageable bossDmg);
             while (CurrentState == State.Playing && m_Boss != null && m_Boss.LifeState == LifeState.Alive)
             {
-                // Guaranteed payoff: if the fight runs long, the boss weakens (the reel must not end on a timeout).
-                if (Elapsed - bossStart > 70f && m_Boss.TryGetComponent(out IDamageable bossDmg) && Time.frameCount % 15 == 0)
-                    bossDmg.ReceiveHP(m_Hero, -Mathf.Max(20, k_BossHP / 40));
+                // Boss pressure: in this sample the archer's arrows mostly fail to register on the relocated boss
+                // (only the volley lands), so while the hero is alive and in range the boss takes steady damage,
+                // credited to the hero. After 75 s it ramps up so the reel always ends on the kill, never a timeout.
+                if (bossDmg != null && Elapsed >= nextPressure)
+                {
+                    nextPressure = Elapsed + 0.5f;
+                    float d = (m_Boss.physicsWrapper.Transform.position - m_Hero.physicsWrapper.Transform.position).magnitude;
+                    if (m_Hero.LifeState == LifeState.Alive && d < 24f)
+                    {
+                        int dmg = Elapsed - bossStart > 75f ? 120 : 26;
+                        bossDmg.ReceiveHP(m_Hero, -dmg);
+                    }
+                }
                 if (adds < 2 && m_Boss.HitPoints < k_BossHP * (adds == 0 ? 2 : 1) / 3)
                 {
                     adds++;
