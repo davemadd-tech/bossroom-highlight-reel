@@ -30,9 +30,8 @@ namespace Unity.BossRoom.Gameplay.GameplayObjects
         [SerializeField, HideInInspector]
         int m_AnimatorDoorOpenBoolID;
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+        // Playcast highlight reel: available in release builds too (was editor/development only).
         public bool ForceOpen;
-#endif
 
         [SerializeField]
         [Tooltip("This physics and navmesh obstacle is enabled when the door is closed.")]
@@ -82,9 +81,7 @@ namespace Unity.BossRoom.Gameplay.GameplayObjects
                     }
                 }
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
                 isAnySwitchOn |= ForceOpen;
-#endif
 
                 IsOpen.Value = isAnySwitchOn;
             }
