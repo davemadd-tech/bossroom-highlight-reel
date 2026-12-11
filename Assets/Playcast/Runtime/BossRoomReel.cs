@@ -69,7 +69,7 @@ namespace Playcast
         int m_SecondWinds;
 
         // runtime changes to shared ScriptableObjects, undone on replay
-        readonly Dictionary<ActionConfig, (float reuse, int amount)> m_ActionRestore = new Dictionary<ActionConfig, (float, int)>();
+        readonly Dictionary<ActionConfig, (float reuse, int amount, int[] dmg)> m_ActionRestore = new Dictionary<ActionConfig, (float, int, int[])>();
         readonly Dictionary<CharacterClass, float> m_SpeedRestore = new Dictionary<CharacterClass, float>();
         int m_BossBaseHPRestore = -1;
         CharacterClass m_BossClass;
@@ -222,6 +222,7 @@ namespace Playcast
             }
 
             HideClutter();
+            Empower(3f, 1f);
             m_Phase = Phase.Fighting;
             BeginPlaying();
             CutFlash();
@@ -364,23 +365,51 @@ namespace Playcast
 
         static Vector3 Flat(Vector3 v) { v.y = 0; return v.sqrMagnitude < 1e-4f ? Vector3.forward : v.normalized; }
 
+        // Hero power for the showcase: the sample's arrows do 5 damage against 15 HP imps, which reads
+        // as slow in a 4-minute reel. Base reel: x3 damage. Overcharged: a further x2 damage, half cooldowns,
+        // +50 % speed. Everything is restored on replay.
+        void Empower(float damageMult, float reuseMult)
+        {
+            if (m_Hero == null) return;
+            var cls = m_Hero.CharacterClass;
+            foreach (var a in new[] { cls.Skill1, cls.Skill2, cls.Skill3 })
+            {
+                if (a == null) continue;
+                var c = a.Config;
+                if (!m_ActionRestore.ContainsKey(c))
+                {
+                    int[] dmg = c.Projectiles == null ? new int[0] : c.Projectiles.Select(p => p.Damage).ToArray();
+                    m_ActionRestore[c] = (c.ReuseTimeSeconds, c.Amount, dmg);
+                }
+                c.ReuseTimeSeconds *= reuseMult;
+                if (c.Amount > 0) c.Amount = Mathf.RoundToInt(c.Amount * damageMult);   // positive Amount = damage
+                if (c.Projectiles != null)
+                    for (int i = 0; i < c.Projectiles.Length; i++)
+                    {
+                        var pi = c.Projectiles[i];
+                        pi.Damage = Mathf.RoundToInt(pi.Damage * damageMult);
+                        c.Projectiles[i] = pi;
+                    }
+            }
+        }
+
         void Overcharge(bool on)
         {
             if (on && m_Hero != null)
             {
+                Empower(2f, 0.5f);
                 var cls = m_Hero.CharacterClass;
-                foreach (var a in new[] { cls.Skill1, cls.Skill2, cls.Skill3 })
-                {
-                    if (a == null || m_ActionRestore.ContainsKey(a.Config)) continue;
-                    m_ActionRestore[a.Config] = (a.Config.ReuseTimeSeconds, a.Config.Amount);
-                    a.Config.ReuseTimeSeconds *= 0.5f;
-                    a.Config.Amount *= 2;
-                }
                 if (!m_SpeedRestore.ContainsKey(cls)) { m_SpeedRestore[cls] = cls.Speed; cls.Speed *= 1.5f; }
             }
             else
             {
-                foreach (var kv in m_ActionRestore) { kv.Key.ReuseTimeSeconds = kv.Value.reuse; kv.Key.Amount = kv.Value.amount; }
+                foreach (var kv in m_ActionRestore)
+                {
+                    kv.Key.ReuseTimeSeconds = kv.Value.reuse; kv.Key.Amount = kv.Value.amount;
+                    if (kv.Key.Projectiles != null)
+                        for (int i = 0; i < kv.Key.Projectiles.Length && i < kv.Value.dmg.Length; i++)
+                        { var pi = kv.Key.Projectiles[i]; pi.Damage = kv.Value.dmg[i]; kv.Key.Projectiles[i] = pi; }
+                }
                 m_ActionRestore.Clear();
                 foreach (var kv in m_SpeedRestore) kv.Key.Speed = kv.Value;
                 m_SpeedRestore.Clear();
