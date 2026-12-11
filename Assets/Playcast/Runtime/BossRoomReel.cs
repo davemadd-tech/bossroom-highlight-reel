@@ -35,15 +35,16 @@ namespace Playcast
     public class BossRoomReel : PlaycastPlayable
     {
         // ---------- tuning ----------
-        const int k_BossHP = 2600;                 // original 500: about 9 seconds against an archer
+        const int k_BossHP = 4200;                 // original 500: about 9 seconds against an archer
         const float k_PlayerDamageScale = 0.6f;    // imps hit softer; the reel is a showcase, not a fail state
         const float k_SecondWindAt = 0.30f;        // heal when HP drops below 30 %
-        static readonly int[] k_AmbushWaves = { 5, 7, 9 };
-        static readonly int[] k_AmbushVandals = { 0, 1, 2 };
-        static readonly int[] k_HordeWaves = { 8, 10, 12 };
-        static readonly int[] k_HordeVandals = { 1, 2, 3 };
-        const float k_WaveGapMax = 8f;             // next wave at the latest after this many seconds
-        const float k_AmbushCap = 75f, k_HordeCap = 80f;
+        static readonly int[] k_AmbushWaves = { 5, 7, 9, 11, 13 };
+        static readonly int[] k_AmbushVandals = { 0, 1, 1, 2, 2 };
+        static readonly int[] k_HordeWaves = { 8, 10, 12, 14, 16 };
+        static readonly int[] k_HordeVandals = { 1, 2, 2, 3, 4 };
+        const float k_WaveGapMax = 10f;            // next wave at the latest after this many seconds
+        const float k_WaveGapMin = 5.5f;           // ...and no sooner than this, so waves read as separate beats
+        const float k_AmbushCap = 70f, k_HordeCap = 75f;
 
         static readonly CharacterTypeEnum[] k_Heroes = { CharacterTypeEnum.Tank, CharacterTypeEnum.Archer, CharacterTypeEnum.Mage, CharacterTypeEnum.Rogue };
         static readonly string[] k_HeroBlurb = { "Shield rush. Takes the hits.", "Volleys from range.", "Bolts and heals.", "Dash strikes from the shadows." };
@@ -264,12 +265,12 @@ namespace Playcast
                 TeleportHero(m_Boss.physicsWrapper.Transform.position - dirB * 11f, from);
             }
             StartBeat("boss", "THE IMP BOSS");
-            bool addsSent = false;
+            int adds = 0;
             while (CurrentState == State.Playing && m_Boss != null && m_Boss.LifeState == LifeState.Alive)
             {
-                if (!addsSent && m_Boss.HitPoints < k_BossHP / 2)
+                if (adds < 2 && m_Boss.HitPoints < k_BossHP * (adds == 0 ? 2 : 1) / 3)
                 {
-                    addsSent = true;
+                    adds++;
                     ShowBanner("REINFORCEMENTS", 1.8f);
                     ReportEvent("reinforcements", "n=6");
                     SpawnRing(m_ImpPrefab, 5, m_Hero.physicsWrapper.Transform.position, 7f, 10f);
@@ -321,7 +322,7 @@ namespace Playcast
                 ReportEvent("wave", $"beat={m_Beat} n={imps[w] + vandals[w]} t={Elapsed:F1}");
                 float waveStart = Elapsed;
                 // Next wave when the fight on screen is over: at most one enemy left near the hero.
-                while (CurrentState == State.Playing && AliveNear(16f) > 1 && Elapsed - waveStart < k_WaveGapMax && Elapsed - beatStart < cap) yield return null;
+                while (CurrentState == State.Playing && (AliveNear(16f) > 1 || Elapsed - waveStart < k_WaveGapMin) && Elapsed - waveStart < k_WaveGapMax && Elapsed - beatStart < cap) yield return null;
                 DespawnStragglers(22f);
                 if (Elapsed - beatStart >= cap) break;
             }
