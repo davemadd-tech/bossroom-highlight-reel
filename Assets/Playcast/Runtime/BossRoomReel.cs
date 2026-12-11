@@ -36,7 +36,7 @@ namespace Playcast
     public class BossRoomReel : PlaycastPlayable
     {
         // ---------- tuning ----------
-        const int k_BossHP = 3600;                 // original 500: about 9 seconds against an archer
+        const int k_BossHP = 2600;                 // original 500: about 9 seconds against an archer
         const float k_PlayerDamageScale = 0.6f;    // imps hit softer; the reel is a showcase, not a fail state
         const float k_SecondWindAt = 0.30f;        // heal when HP drops below 30 %
         static readonly int[] k_AmbushWaves = { 5, 7, 9, 11, 13 };
@@ -293,8 +293,12 @@ namespace Playcast
             }
             StartBeat("boss", "THE IMP BOSS");
             int adds = 0;
+            float bossStart = Elapsed;
             while (CurrentState == State.Playing && m_Boss != null && m_Boss.LifeState == LifeState.Alive)
             {
+                // Guaranteed payoff: if the fight runs long, the boss weakens (the reel must not end on a timeout).
+                if (Elapsed - bossStart > 70f && m_Boss.TryGetComponent(out IDamageable bossDmg) && Time.frameCount % 15 == 0)
+                    bossDmg.ReceiveHP(m_Hero, -Mathf.Max(20, k_BossHP / 40));
                 if (adds < 2 && m_Boss.HitPoints < k_BossHP * (adds == 0 ? 2 : 1) / 3)
                 {
                     adds++;
@@ -561,7 +565,7 @@ namespace Playcast
                         MarkFirstInput();
                         var cls = m_Hero.CharacterClass;
                         var target = foes[0];
-                        if (m_Beat == "boss" && m_Boss != null && m_Boss.LifeState == LifeState.Alive && foes.Count(f => f.CharacterType != CharacterTypeEnum.ImpBoss) < 3) target = m_Boss;
+                        if (m_Beat == "boss" && m_Boss != null && m_Boss.LifeState == LifeState.Alive) target = m_Boss;
 
                         // area special on clusters (Archer volley), every ~5 s
                         if (cls.Skill3 != null && Clock > nextSpecial && cls.CharacterType == CharacterTypeEnum.Archer)
