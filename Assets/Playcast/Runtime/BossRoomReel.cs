@@ -42,7 +42,7 @@ namespace Playcast
         static readonly int[] k_AmbushVandals = { 0, 1, 2 };
         static readonly int[] k_HordeWaves = { 8, 10, 12 };
         static readonly int[] k_HordeVandals = { 1, 2, 3 };
-        const float k_WaveGapMax = 14f;            // next wave at the latest after this many seconds
+        const float k_WaveGapMax = 8f;             // next wave at the latest after this many seconds
         const float k_AmbushCap = 75f, k_HordeCap = 80f;
 
         static readonly CharacterTypeEnum[] k_Heroes = { CharacterTypeEnum.Tank, CharacterTypeEnum.Archer, CharacterTypeEnum.Mage, CharacterTypeEnum.Rogue };
@@ -236,7 +236,7 @@ namespace Playcast
             // Beat 1: ambush at the dungeon entrance
             m_Beat = "ambush";
             StartBeat("ambush", "AMBUSH!");
-            yield return Waves(k_AmbushWaves, k_AmbushVandals, 7f, 10f, k_AmbushCap, firstWaveDelay: 0.6f);
+            yield return Waves(k_AmbushWaves, k_AmbushVandals, 4.5f, 7.5f, k_AmbushCap, firstWaveDelay: 0.6f);
             if (CurrentState != State.Playing) yield break;
 
             // Beat 2: overcharged, through the gate into the horde
@@ -251,7 +251,7 @@ namespace Playcast
                 TeleportHero(gate.transform.position + dir * 9f, gate.transform.position - dir * 4f);
             }
             StartBeat("overcharged", "OVERCHARGED!  DOUBLE POWER");
-            yield return Waves(k_HordeWaves, k_HordeVandals, 7f, 11f, k_HordeCap, firstWaveDelay: 1.2f);
+            yield return Waves(k_HordeWaves, k_HordeVandals, 5f, 8.5f, k_HordeCap, firstWaveDelay: 1.2f);
             if (CurrentState != State.Playing) yield break;
 
             // Beat 3: the boss
@@ -320,11 +320,37 @@ namespace Playcast
                 if (w > 0) { ShowBanner(w == imps.Length - 1 ? "FINAL WAVE" : $"WAVE {w + 1}", 1.6f); }
                 ReportEvent("wave", $"beat={m_Beat} n={imps[w] + vandals[w]} t={Elapsed:F1}");
                 float waveStart = Elapsed;
-                while (CurrentState == State.Playing && AliveSpawned() > 1 && Elapsed - waveStart < k_WaveGapMax && Elapsed - beatStart < cap) yield return null;
+                // Next wave when the fight on screen is over: at most one enemy left near the hero.
+                while (CurrentState == State.Playing && AliveNear(16f) > 1 && Elapsed - waveStart < k_WaveGapMax && Elapsed - beatStart < cap) yield return null;
+                DespawnStragglers(22f);
                 if (Elapsed - beatStart >= cap) break;
             }
-            while (CurrentState == State.Playing && AliveSpawned() > 0 && Elapsed - beatStart < cap) yield return null;
+            float tail = Elapsed;
+            while (CurrentState == State.Playing && AliveNear(16f) > 0 && Elapsed - tail < k_WaveGapMax && Elapsed - beatStart < cap) yield return null;
+            DespawnStragglers(0f);
             if (CurrentState == State.Playing) ShowBanner("CLEARED", 1.2f);
+        }
+
+        int AliveNear(float radius)
+        {
+            m_Spawned.RemoveAll(c => c == null);
+            if (m_Hero == null) return 0;
+            Vector3 me = m_Hero.physicsWrapper.Transform.position;
+            return m_Spawned.Count(c => c.IsSpawned && c.LifeState == LifeState.Alive &&
+                (c.physicsWrapper.Transform.position - me).sqrMagnitude < radius * radius);
+        }
+
+        // Imps that got stuck behind geometry or wandered off: remove them so nothing waits on them.
+        void DespawnStragglers(float beyond)
+        {
+            if (m_Hero == null) return;
+            Vector3 me = m_Hero.physicsWrapper.Transform.position;
+            foreach (var c in m_Spawned.ToList())
+            {
+                if (c == null || !c.IsSpawned || c.LifeState != LifeState.Alive) continue;
+                if ((c.physicsWrapper.Transform.position - me).sqrMagnitude >= beyond * beyond)
+                { c.NetworkObject.Despawn(true); m_Spawned.Remove(c); }
+            }
         }
 
         int AliveSpawned()
