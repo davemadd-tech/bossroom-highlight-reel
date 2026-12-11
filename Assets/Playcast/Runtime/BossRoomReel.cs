@@ -36,7 +36,7 @@ namespace Playcast
     public class BossRoomReel : PlaycastPlayable
     {
         // ---------- tuning ----------
-        const int k_BossHP = 4200;                 // original 500: about 9 seconds against an archer
+        const int k_BossHP = 3600;                 // original 500: about 9 seconds against an archer
         const float k_PlayerDamageScale = 0.6f;    // imps hit softer; the reel is a showcase, not a fail state
         const float k_SecondWindAt = 0.30f;        // heal when HP drops below 30 %
         static readonly int[] k_AmbushWaves = { 5, 7, 9, 11, 13 };
@@ -84,7 +84,7 @@ namespace Playcast
 
         protected override void Awake()
         {
-            sessionSeconds = 240f;
+            sessionSeconds = 300f;
             gameTitle = "BOSS ROOM";
             scoreLabel = "IMPS";
             ctaText = "PLAY THE FULL GAME";
@@ -278,9 +278,18 @@ namespace Playcast
                 if (m_BossBaseHPRestore < 0) m_BossBaseHPRestore = m_BossClass.BaseHP.Value;
                 m_BossClass.BaseHP.Value = k_BossHP;
                 m_Boss.NetHealthState.HitPoints.Value = k_BossHP;
-                Vector3 bp = m_Boss.physicsWrapper.Transform.position;
-                Vector3 dirB = Flat(bp - from);
-                TeleportHero(bp - dirB * 11f, bp - dirB * 20f);
+                // Bring the boss to the hero (inside the boss room) so the fight starts on camera,
+                // rather than dropping the hero near a boss that may sit behind a wall.
+                Vector3 hp = m_Hero.physicsWrapper.Transform.position;
+                Vector3 toward = Flat(m_Boss.physicsWrapper.Transform.position - hp);
+                Vector3 spot = hp + toward * 9f;
+                for (float r = 2f; r <= 10f; r += 4f)
+                    if (NavMesh.SamplePosition(spot, out var sh, r, NavMesh.AllAreas)) { spot = sh.position; break; }
+                m_Boss.Movement.Teleport(spot);
+                m_Boss.physicsWrapper.Transform.rotation = Quaternion.LookRotation(Flat(hp - spot));
+                CutFlash();
+                ReportEvent("boss_ready", $"hp={k_BossHP}");
+                StartCoroutine(ReportBossHp());
             }
             StartBeat("boss", "THE IMP BOSS");
             int adds = 0;
@@ -310,6 +319,15 @@ namespace Playcast
         }
 
         // Hide the sample's tutorial popup and developer network overlays (stats text, RNSM hint).
+        IEnumerator ReportBossHp()
+        {
+            while (m_Boss != null && m_Boss.LifeState == LifeState.Alive && CurrentState == State.Playing)
+            {
+                ReportEvent("boss_hp", $"hp={m_Boss.HitPoints} t={Elapsed:F1}");
+                yield return WaitClock(10f);
+            }
+        }
+
         IEnumerator HideClutterLater()
         {
             for (int i = 0; i < 4; i++) { yield return WaitClock(0.5f); HideClutter(); }
@@ -634,7 +652,7 @@ namespace Playcast
                 GUI.depth = -1000;
                 Fill(new Rect(0, 0, Screen.width, Screen.height), new Color(0.03f, 0.02f, 0.06f, 0.78f));
                 ShadowLabel(new Rect(0, Screen.height * 0.10f, Screen.width, 100 * s), "CHOOSE YOUR HERO", Style(76, TextAnchor.MiddleCenter, FontStyle.Bold, new Color(1f, 0.82f, 0.35f)));
-                ShadowLabel(new Rect(0, Screen.height * 0.19f, Screen.width, 60 * s), "Clear the dungeon. Beat the Imp Boss. Four minutes.", Style(34, TextAnchor.MiddleCenter, FontStyle.Normal));
+                ShadowLabel(new Rect(0, Screen.height * 0.19f, Screen.width, 60 * s), "Clear the dungeon. Beat the Imp Boss. Five minutes on the clock.", Style(34, TextAnchor.MiddleCenter, FontStyle.Normal));
                 float cardW = 380 * s, cardH = 520 * s, gap = 40 * s;
                 float x0 = (Screen.width - (cardW * 4 + gap * 3)) / 2f, y0 = Screen.height * 0.30f;
                 for (int i = 0; i < k_Heroes.Length; i++)
