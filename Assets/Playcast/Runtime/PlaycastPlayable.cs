@@ -229,7 +229,7 @@ namespace Playcast
             {
                 int sec = Mathf.CeilToInt(Mathf.Max(TimeLeft, 0));
                 ShadowLabel(new Rect(0, 22 * s, Screen.width, 80 * s), $"{sec / 60}:{sec % 60:00}", Style(58, TextAnchor.UpperCenter));
-                ShadowLabel(new Rect(Screen.width - 640 * s, 30 * s, 600 * s, 60 * s), $"{scoreLabel}  {Score}", Style(38, TextAnchor.UpperRight));
+                ShadowLabel(new Rect(0, 88 * s, Screen.width, 50 * s), $"{scoreLabel}  {Score}", Style(36, TextAnchor.UpperCenter, FontStyle.Bold, new Color(1f, 0.85f, 0.45f)));
                 if (touchMode)
                     for (int i = 0; i < touchButtons.Length; i++)
                     {

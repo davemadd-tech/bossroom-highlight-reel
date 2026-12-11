@@ -220,6 +220,7 @@ namespace Playcast
                 m_Boss.NetHealthState.HitPoints.Value = k_BossHP;
             }
 
+            HideClutter();
             m_Phase = Phase.Fighting;
             BeginPlaying();
             CutFlash();
@@ -228,6 +229,7 @@ namespace Playcast
             if (m_Autoplay) StartCoroutine(AutoplayBot());
 
             Vector3 start = m_Hero.physicsWrapper.Transform.position;
+            StartCoroutine(HideClutterLater());
 
             // Beat 1: ambush at the dungeon entrance
             m_Beat = "ambush";
@@ -284,6 +286,23 @@ namespace Playcast
             yield return WaitClock(2.8f);
             int sec = Mathf.RoundToInt(m_ClearTime);
             EndSession("DUNGEON CLEARED", $"Cleared in {sec / 60}:{sec % 60:00}   ·   {Score} imps destroyed");
+        }
+
+        // Hide the sample's tutorial popup and developer network overlays (stats text, RNSM hint).
+        IEnumerator HideClutterLater()
+        {
+            for (int i = 0; i < 4; i++) { yield return WaitClock(0.5f); HideClutter(); }
+        }
+
+        static void HideClutter()
+        {
+            foreach (var t in Resources.FindObjectsOfTypeAll<Transform>())
+            {
+                if (t == null || t.hideFlags != HideFlags.None || !t.gameObject.scene.IsValid()) continue;
+                string n = t.name;
+                if (n == "HowToPlayPopupPanel" || n.Contains("NetStatsMonitor") || n == "UI Host Type Text" || n == "UI Stat Text" || n == "UI Bad Conditions Text")
+                    t.gameObject.SetActive(false);
+            }
         }
 
         IEnumerator Waves(int[] imps, int[] vandals, float rMin, float rMax, float cap, float firstWaveDelay)

@@ -11,6 +11,11 @@ name: Playcast reel build
 
 on:
   workflow_dispatch:
+    inputs:
+      record:
+        description: Render the preview video after building
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths: ['Assets/**', 'Packages/**', 'ProjectSettings/**', '.github/workflows/playcast-reel.yml']
@@ -67,4 +72,57 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.path }}
+          retention-days: 30
+
+  record:
+    name: Render preview video
+    needs: build
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.record) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - name: Install software rendering + ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgl1-mesa-dri libglu1-mesa mesa-utils ffmpeg > /dev/null
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: BossRoom-HighlightReel-linux-recorder
+          path: player
+
+      - name: Play the reel with the autoplay bot and capture frames (30 fps game clock)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          GALLIUM_DRIVER: llvmpipe
+          LP_NUM_THREADS: '4'
+        run: |
+          chmod +x player/BossRoomReel.x86_64
+          mkdir -p out
+          timeout 330m xvfb-run -a -s "-screen 0 1280x720x24" ./player/BossRoomReel.x86_64 \
+            -screen-width 1280 -screen-height 720 -screen-fullscreen 0 -force-glcore \
+            -logFile out/reel.log -playcast-record out || true
+          grep REEL_EVENT out/reel.log | grep -v record_progress || true
+          cat out/done.txt out/audio.txt || true
+          ls out/frames | wc -l
+
+      - name: Encode MP4 (1080p)
+        run: |
+          RATE=$(sed -n 's/.*rate=\([0-9]*\).*/\1/p' out/audio.txt); CH=$(sed -n 's/.*channels=\([0-9]*\).*/\1/p' out/audio.txt)
+          ffmpeg -y -loglevel error -framerate 30 -i out/frames/f%06d.jpg -f f32le -ar ${RATE:-48000} -ac ${CH:-2} -i out/audio.f32 \
+            -vf "scale=1920:1080:flags=lanczos" -c:v libx264 -preset slow -crf 17 -pix_fmt yuv420p -profile:v high \
+            -c:a aac -b:a 192k -shortest -movflags +faststart BossRoom-HighlightReel-1080p.mp4
+          ffmpeg -y -loglevel error -i BossRoom-HighlightReel-1080p.mp4 -vf scale=1280:720 -c:v libx264 -preset medium -crf 23 \
+            -profile:v main -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart BossRoom-HighlightReel-720p.mp4
+          mkdir -p stills; for i in 000060 001500 003000 004500 006000; do cp out/frames/f$i.jpg stills/ 2>/dev/null || true; done
+          ls -la *.mp4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BossRoom-HighlightReel-video
+          path: |
+            BossRoom-HighlightReel-1080p.mp4
+            BossRoom-HighlightReel-720p.mp4
+            out/reel.log
+            stills
           retention-days: 30
